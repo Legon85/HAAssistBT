@@ -1,6 +1,7 @@
 package io.homeassistant.companion.android.assist
 
 import android.app.Application
+import android.content.Intent
 import android.content.pm.PackageManager
 import io.homeassistant.companion.android.common.assist.AssistAudioStrategy
 import io.homeassistant.companion.android.common.data.integration.IntegrationRepository
@@ -23,6 +24,7 @@ import io.homeassistant.companion.android.common.util.AudioUrlPlayer
 import io.homeassistant.companion.android.common.util.PlaybackState
 import io.homeassistant.companion.android.testing.unit.MainDispatcherJUnit5Extension
 import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.unmockkAll
@@ -39,6 +41,7 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
@@ -137,6 +140,59 @@ class AssistViewModelTest {
     @AfterEach
     fun tearDown() {
         unmockkAll()
+    }
+
+    @Test
+    fun `Given recording When external Assist is invoked again Then keep current recording`() = runTest {
+        val events = MutableSharedFlow<AssistPipelineEvent>()
+        coEvery {
+            webSocketRepository.runAssistPipelineForVoice(any(), any(), anyNullable(), anyNullable(), anyNullable())
+        } returns events
+        viewModel = createAndInitialize(hasPermission = true)
+        runCurrent()
+
+        val intent = mockk<Intent>(relaxed = true) {
+            every { action } returns Intent.ACTION_VOICE_COMMAND
+        }
+        viewModel.onNewIntent(intent, lockedMatches = true)
+        runCurrent()
+
+        assertEquals(
+            io.homeassistant.companion.android.common.assist.AssistViewModelBase.AssistInputMode.VOICE_ACTIVE,
+            viewModel.inputMode,
+        )
+        coVerify(exactly = 1) {
+            webSocketRepository.runAssistPipelineForVoice(any(), any(), anyNullable(), anyNullable(), anyNullable())
+        }
+        viewModel.onDestroy()
+    }
+
+    @Test
+    fun `Given completed command When external Assist is invoked Then start next recording`() = runTest {
+        val events = MutableSharedFlow<AssistPipelineEvent>()
+        coEvery {
+            webSocketRepository.runAssistPipelineForVoice(any(), any(), anyNullable(), anyNullable(), anyNullable())
+        } returns events
+        viewModel = createAndInitialize(hasPermission = true)
+        runCurrent()
+        events.emit(AssistPipelineEvent(type = AssistPipelineEventType.RUN_END, data = null))
+        runCurrent()
+        val intent = mockk<Intent>(relaxed = true) {
+            every { action } returns Intent.ACTION_VOICE_COMMAND
+            every { getBooleanExtra("start_listening", true) } returns true
+            every { getStringExtra("pipeline") } returns null
+        }
+        viewModel.onNewIntent(intent, lockedMatches = true)
+        runCurrent()
+
+        assertEquals(
+            io.homeassistant.companion.android.common.assist.AssistViewModelBase.AssistInputMode.VOICE_ACTIVE,
+            viewModel.inputMode,
+        )
+        coVerify(exactly = 2) {
+            webSocketRepository.runAssistPipelineForVoice(any(), any(), anyNullable(), anyNullable(), anyNullable())
+        }
+        viewModel.onDestroy()
     }
 
     @Nested

@@ -35,8 +35,8 @@ class AssistAudioStrategyFactory @Inject constructor(
      *
      * @param context Used to obtain the system [android.media.AudioManager] and to resume the
      *   background wake word listener when the strategy stops
-     * @param bluetoothVoiceCommand Whether Assist was launched by a Bluetooth voice-command action.
-     *   Only those sessions explicitly request Bluetooth microphone routing.
+     * @param bluetoothVoiceCommand Whether this foreground Assist dialog should prefer a
+     *   connected headset. Wake-word detection retains its original audio strategy.
      * @param wakeWordPhrase Wake word phrase from an external source (e.g. Intent extra). When
      *   provided, a [WakeWordAssistAudioStrategy] is created and the phrase is used to resolve
      *   the matching wake word model from available models
@@ -68,6 +68,7 @@ class AssistAudioStrategyFactory @Inject constructor(
                 voiceAudioRecorder
             },
             audioManager = audioManager,
+            bluetoothPlaybackHandoff = bluetoothVoiceCommand && audioManager != null,
         )
     }
 }

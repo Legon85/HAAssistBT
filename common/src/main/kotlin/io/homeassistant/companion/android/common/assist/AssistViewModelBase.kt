@@ -33,6 +33,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.launch
 import timber.log.Timber
@@ -128,6 +129,13 @@ abstract class AssistViewModelBase(
 
     /** Whether TTS audio is currently being played back. Updated by playback handlers. */
     protected var isPlayingAudio = false
+    private var activePipelineJob: Job? = null
+
+    protected fun isAssistRequestBusy(): Boolean =
+        activePipelineJob?.isActive == true || currentPlayAudioJob?.isActive == true
+
+    private val bluetoothStrategy: DefaultAssistAudioStrategy?
+        get() = (audioStrategy as? DefaultAssistAudioStrategy)?.takeIf { it.bluetoothPlaybackHandoff }
 
     /**
      * @param text input to run an intent pipeline with, or `null` to run a STT pipeline (check if
@@ -142,6 +150,9 @@ abstract class AssistViewModelBase(
         onEvent: (AssistEvent) -> Unit,
     ) {
         val isVoice = text == null
+        val captureFinished = if (isVoice && bluetoothStrategy != null) CompletableDeferred<Unit>() else null
+        currentPathBeingPlayed = null
+        if (bluetoothStrategy != null) activePipelineJob?.cancel()
         var job: Job? = null
         job = viewModelScope.launch {
             val flow = try {
@@ -174,12 +185,16 @@ abstract class AssistViewModelBase(
                             event.data as? AssistPipelineRunStart,
                             isVoice,
                             onEvent,
+                            captureFinished,
                         )
                         onEvent(AssistEvent.PipelineStarted)
                     }
 
                     AssistPipelineEventType.STT_START -> handleSttStart()
-                    AssistPipelineEventType.STT_END -> handleSttEnd(event.data as? AssistPipelineSttEnd, onEvent)
+                    AssistPipelineEventType.STT_END -> {
+                        handleSttEnd(event.data as? AssistPipelineSttEnd, onEvent)
+                        captureFinished?.complete(Unit)
+                    }
                     AssistPipelineEventType.INTENT_PROGRESS -> handleIntentProgress(
                         event.data as? AssistPipelineIntentProgress,
                         onEvent,
@@ -194,15 +209,19 @@ abstract class AssistViewModelBase(
                         event.data as? AssistPipelineTtsEnd,
                         isVoice,
                         onEvent,
+                        captureFinished,
                     )
 
                     AssistPipelineEventType.RUN_END -> {
                         stopRecording()
+                        captureFinished?.complete(Unit)
                         job?.cancel()
                         onEvent(AssistEvent.PipelineEnded)
                     }
 
                     AssistPipelineEventType.ERROR -> if (handleError(event.data as? AssistPipelineError, onEvent)) {
+                        if (captureFinished != null) stopPlayback()
+                        captureFinished?.complete(Unit)
                         job?.cancel()
                     }
 
@@ -211,12 +230,24 @@ abstract class AssistViewModelBase(
                     }
                 }
             } ?: run {
+                stopRecording()
                 onEvent(AssistEvent.Message.Output(app.getString(R.string.assist_error)))
             }
         }
+        activePipelineJob = job
     }
 
-    private fun handleRunStart(data: AssistPipelineRunStart?, isVoice: Boolean, onEvent: (AssistEvent) -> Unit) {
+    private suspend fun awaitPlaybackRoute(captureFinished: CompletableDeferred<Unit>?) {
+        captureFinished?.await()
+        bluetoothStrategy?.awaitPlaybackRoute()
+    }
+
+    private fun handleRunStart(
+        data: AssistPipelineRunStart?,
+        isVoice: Boolean,
+        onEvent: (AssistEvent) -> Unit,
+        captureFinished: CompletableDeferred<Unit>?,
+    ) {
         if (!isVoice) return
 
         data?.ttsOutput?.let { ttsOutput ->
@@ -227,20 +258,17 @@ abstract class AssistViewModelBase(
                 stopPlayback()
                 currentPlayAudioJob = viewModelScope.launch {
                     try {
-                        playAudio(audioPath).collect { state ->
-                            when (state) {
-                                PlaybackState.PLAYING -> isPlayingAudio = true
-                                PlaybackState.STOP_PLAYING -> {
-                                    isPlayingAudio = false
-                                    onEvent(AssistEvent.PlaybackFinished)
-                                    notifyContinueConversationIfNeeded(onEvent)
-                                }
-                                PlaybackState.READY -> { /* No op */ }
-                            }
+                        awaitPlaybackRoute(captureFinished)
+                        playAudio(audioPath).firstOrNull { state ->
+                            if (state == PlaybackState.PLAYING) isPlayingAudio = true
+                            state == PlaybackState.STOP_PLAYING
                         }
                     } finally {
                         isPlayingAudio = false
                     }
+                    onEvent(AssistEvent.PlaybackFinished)
+                    if (bluetoothStrategy != null) activePipelineJob?.join()
+                    notifyContinueConversationIfNeeded(onEvent)
                 }
             }
         }
@@ -281,7 +309,12 @@ abstract class AssistViewModelBase(
      * streaming TTS in RUN_START. If [currentPathBeingPlayed] is set, audio is already
      * playing from RUN_START and this handler is skipped.
      */
-    private fun handleTtsEnd(data: AssistPipelineTtsEnd?, isVoice: Boolean, onEvent: (AssistEvent) -> Unit) {
+    private fun handleTtsEnd(
+        data: AssistPipelineTtsEnd?,
+        isVoice: Boolean,
+        onEvent: (AssistEvent) -> Unit,
+        captureFinished: CompletableDeferred<Unit>?,
+    ) {
         if (!isVoice || currentPathBeingPlayed != null) return
 
         currentPlayAudioJob = viewModelScope.launch {
@@ -289,12 +322,14 @@ abstract class AssistViewModelBase(
             if (!audioPath.isNullOrBlank()) {
                 isPlayingAudio = true
                 try {
-                    playAudio(audioPath).first { state -> state == PlaybackState.STOP_PLAYING }
+                    awaitPlaybackRoute(captureFinished)
+                    playAudio(audioPath).firstOrNull { state -> state == PlaybackState.STOP_PLAYING }
                 } finally {
                     isPlayingAudio = false
                 }
                 onEvent(AssistEvent.PlaybackFinished)
             }
+            if (bluetoothStrategy != null) activePipelineJob?.join()
             notifyContinueConversationIfNeeded(onEvent)
         }
     }
@@ -398,9 +433,10 @@ abstract class AssistViewModelBase(
     }
 
     private fun finalizeRecording(handlerId: Int, sendRecorded: Boolean) {
+        val finishedRecorder = recorderJob
         viewModelScope.launch {
             if (sendRecorded) {
-                recorderJob?.join()
+                finishedRecorder?.join()
                 try {
                     serverManager.webSocketRepository(selectedServerId).sendVoiceData(
                         handlerId,
@@ -412,7 +448,7 @@ abstract class AssistViewModelBase(
                     Timber.e(e, "Failed to finalize recording")
                 }
             }
-            clearRecorderState()
+            if (recorderJob === finishedRecorder) clearRecorderState()
         }
     }
 

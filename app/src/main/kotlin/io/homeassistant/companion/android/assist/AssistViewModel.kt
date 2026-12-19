@@ -191,12 +191,25 @@ class AssistViewModel @AssistedInject constructor(
             intent.action in
             listOf(Intent.ACTION_ASSIST, "android.intent.action.VOICE_ASSIST", Intent.ACTION_VOICE_COMMAND)
         ) {
+            // An external launch is a request to listen, not a microphone toggle.
+            // Ignore duplicate launches while a command or its spoken response is active.
+            if (inputMode == AssistInputMode.VOICE_ACTIVE || isAssistRequestBusy()) {
+                Timber.d("Ignoring duplicate Assist invocation while busy")
+                return
+            }
             if (!lockedMatches && inputMode != AssistInputMode.BLOCKED) {
                 _conversation.clear()
                 _conversation.add(startMessage)
             }
-            if (inputMode == AssistInputMode.VOICE_ACTIVE || inputMode == AssistInputMode.VOICE_INACTIVE) {
-                onMicrophoneInput()
+            if (!intent.getBooleanExtra("start_listening", true)) return
+            val requestedPipeline = intent.getStringExtra("pipeline")
+            if (!requestedPipeline.isNullOrBlank() && requestedPipeline != selectedPipeline?.id) {
+                recorderAutoStart = true
+                viewModelScope.launch { setPipeline(requestedPipeline) }
+            } else if (selectedPipeline?.sttEngine != null &&
+                inputMode in listOf(AssistInputMode.VOICE_INACTIVE, AssistInputMode.TEXT)
+            ) {
+                onMicrophoneInput(proactive = null)
             }
         }
     }

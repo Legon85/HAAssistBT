@@ -40,10 +40,13 @@ interface AssistAudioStrategy : AssistAudioFocus {
 class DefaultAssistAudioStrategy(
     private val voiceAudioRecorder: VoiceAudioRecorder,
     audioManager: AudioManager? = null,
+    val bluetoothPlaybackHandoff: Boolean = false,
 ) : AssistAudioStrategy,
     AssistAudioFocus by AssistAudioFocusImpl(audioManager) {
 
     override suspend fun audioData(): Flow<ShortArray> = voiceAudioRecorder.audioData()
 
     override val wakeWordDetected: Flow<String> = emptyFlow()
+
+    suspend fun awaitPlaybackRoute() = voiceAudioRecorder.awaitBluetoothRelease()
 }

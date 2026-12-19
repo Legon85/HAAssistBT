@@ -3,6 +3,7 @@ package io.homeassistant.companion.android.common.util
 import android.annotation.SuppressLint
 import android.media.AudioFormat
 import android.media.AudioRecord
+import android.os.Build
 import android.media.MediaRecorder.AudioSource
 import androidx.annotation.VisibleForTesting
 import kotlinx.coroutines.CoroutineDispatcher
@@ -10,7 +11,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.ProducerScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flowOn
@@ -18,6 +22,7 @@ import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
 
 /**
@@ -89,6 +94,30 @@ class VoiceAudioRecorder(
 ) {
     private val mutex = Mutex()
     private var sharedFlow: Flow<ShortArray>? = null
+    private val bluetoothCaptureActive = MutableStateFlow(false)
+
+    @Volatile
+    private var lastBluetoothReleaseNanos: Long? = null
+
+    /** Wait for capture cleanup and give the device time to restore its media route.
+     * HONOR can take more than one second to leave SCO after clearCommunicationDevice().
+     * Never block TTS indefinitely if an OEM audio service misbehaves.
+     */
+    suspend fun awaitBluetoothRelease() {
+        if (bluetoothAudioRouting == null) return
+        val released = withTimeoutOrNull(4_000L) {
+            bluetoothCaptureActive.first { !it }
+        }
+        if (released == null) {
+            Timber.w("Bluetooth recording cleanup timed out before TTS")
+            return
+        }
+        lastBluetoothReleaseNanos?.let { releasedAt ->
+            val elapsedMs = (System.nanoTime() - releasedAt) / 1_000_000L
+            val remainingMs = (1_600L - elapsedMs).coerceIn(0L, 1_600L)
+            if (remainingMs > 0) delay(remainingMs)
+        }
+    }
 
     /**
      * Returns a shared flow of audio samples as [ShortArray] chunks.
@@ -108,8 +137,11 @@ class VoiceAudioRecorder(
 
     private fun createSharedFlow(): Flow<ShortArray> {
         val upstream = channelFlow {
-            var bluetoothConnected = bluetoothAudioRouting?.start() == true
+            var bluetoothConnected = false
+            if (bluetoothAudioRouting != null) bluetoothCaptureActive.value = true
             try {
+                bluetoothConnected = bluetoothAudioRouting?.start() == true
+                Timber.i("Assist microphone Bluetooth route selected=%s", bluetoothConnected)
                 val recorder = if (bluetoothConnected) {
                     val bluetoothRecorder = runCatching { bluetoothAudioRecordFactory() }
                         .onFailure { Timber.w(it, "Unable to create Bluetooth voice recorder") }
@@ -119,7 +151,9 @@ class VoiceAudioRecorder(
                     } else {
                         bluetoothRecorder?.release()
                         bluetoothAudioRouting?.stop()
+                        lastBluetoothReleaseNanos = System.nanoTime()
                         bluetoothConnected = false
+                        Timber.w("Bluetooth recorder initialization failed; using phone microphone")
                         audioRecordFactory()
                     }
                 } else {
@@ -134,7 +168,14 @@ class VoiceAudioRecorder(
 
                 recordAudio(recorder)
             } finally {
-                if (bluetoothConnected) bluetoothAudioRouting?.stop()
+                try {
+                    if (bluetoothConnected) {
+                        bluetoothAudioRouting?.stop()
+                        lastBluetoothReleaseNanos = System.nanoTime()
+                    }
+                } finally {
+                    bluetoothCaptureActive.value = false
+                }
             }
         }.flowOn(recorderDispatcher)
 
@@ -157,11 +198,19 @@ class VoiceAudioRecorder(
         try {
             recorder.startRecording()
             val buffer = ShortArray(chunkSize)
+            var routeLogged = false
 
             while (isActive) {
                 val readResult = recorder.read(buffer, 0, chunkSize)
                 when {
                     readResult > 0 -> {
+                        if (!routeLogged) {
+                            routeLogged = true
+                            if (SdkVersion.isAtLeast(Build.VERSION_CODES.N)) {
+                                val deviceType = runCatching { recorder.routedDevice?.type }.getOrNull()
+                                Timber.i("Assist actual microphone device type=%s sampleRate=%d", deviceType, actualSampleRate)
+                            }
+                        }
                         val chunk = buffer.copyOf(readResult)
                         val output = when {
                             actualSampleRate > VOICE_SAMPLE_RATE ->

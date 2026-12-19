@@ -17,11 +17,23 @@ import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class VoiceAudioRecorderTest {
+
+    @BeforeEach
+    fun setSdk() {
+        SdkVersion.sdkInt = 31 // Android 12
+    }
+
+    @AfterEach
+    fun resetSdk() {
+        SdkVersion.resetSdkInt()
+    }
 
     @Nested
     inner class `Audio recording lifecycle` {

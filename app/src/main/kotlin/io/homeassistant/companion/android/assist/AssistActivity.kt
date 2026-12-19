@@ -47,7 +47,7 @@ class AssistActivity : BaseActivity() {
                     audioStrategyFactory.create(
                         applicationContext,
                         wakeWordPhrase,
-                        bluetoothVoiceCommand = intent.action == Intent.ACTION_VOICE_COMMAND,
+                        bluetoothVoiceCommand = wakeWordPhrase == null,
                     ),
                 )
             }
@@ -192,8 +192,12 @@ class AssistActivity : BaseActivity() {
         this.intent = intent
 
         val isLocked = getSystemService<KeyguardManager>()?.isKeyguardLocked ?: false
-        viewModel.onNewIntent(intent, contextIsLocked == isLocked)
+        val lockedMatches = contextIsLocked == isLocked
         updateShowWhenLocked(isLocked)
+        viewModel.setPermissionInfo(hasRecordingPermission()) {
+            requestPermission.launch(Manifest.permission.RECORD_AUDIO)
+        }
+        viewModel.onNewIntent(intent, lockedMatches)
     }
 
     /** Set flags to show dialog when (un)locked, and prevent unlocked dialogs from resuming while locked **/

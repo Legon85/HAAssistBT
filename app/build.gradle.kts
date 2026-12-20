@@ -9,7 +9,7 @@ android {
     useLibrary("android.car")
 
     defaultConfig {
-        versionName = "2026.11.1-bt.2"
+        versionName = "2026.11.1-bt.3"
         manifestPlaceholders["sentryRelease"] = "$applicationId@$versionName"
         manifestPlaceholders["sentryDsn"] = System.getenv("SENTRY_DSN") ?: ""
 

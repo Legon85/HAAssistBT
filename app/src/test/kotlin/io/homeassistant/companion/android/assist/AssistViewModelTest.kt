@@ -14,6 +14,8 @@ import io.homeassistant.companion.android.common.data.websocket.impl.entities.As
 import io.homeassistant.companion.android.common.data.websocket.impl.entities.AssistPipelineIntentEnd
 import io.homeassistant.companion.android.common.data.websocket.impl.entities.AssistPipelineListResponse
 import io.homeassistant.companion.android.common.data.websocket.impl.entities.AssistPipelineResponse
+import io.homeassistant.companion.android.common.data.websocket.impl.entities.AssistPipelineRunStart
+import io.homeassistant.companion.android.common.data.websocket.impl.entities.AssistPipelineSttEnd
 import io.homeassistant.companion.android.common.data.websocket.impl.entities.AssistPipelineTtsEnd
 import io.homeassistant.companion.android.common.data.websocket.impl.entities.ConversationResponse
 import io.homeassistant.companion.android.common.data.websocket.impl.entities.ConversationSpeechPlainResponse
@@ -104,13 +106,13 @@ class AssistViewModelTest {
         coEvery { serverManager.servers() } returns listOf()
     }
 
-    private fun createViewModel(): AssistViewModel {
+    private fun createViewModel(audio: Flow<ShortArray> = emptyFlow()): AssistViewModel {
         return AssistViewModel(
             serverManager = serverManager,
             audioUrlPlayer = audioUrlPlayer,
             application = application,
             initialAudioStrategy = object : AssistAudioStrategy {
-                override suspend fun audioData(): Flow<ShortArray> = emptyFlow()
+                override suspend fun audioData(): Flow<ShortArray> = audio
 
                 override val wakeWordDetected: Flow<String> = emptyFlow()
 
@@ -193,6 +195,163 @@ class AssistViewModelTest {
             webSocketRepository.runAssistPipelineForVoice(any(), any(), anyNullable(), anyNullable(), anyNullable())
         }
         viewModel.onDestroy()
+    }
+
+    @Nested
+    inner class ExternalVoiceConversationTest {
+        private val events = MutableSharedFlow<AssistPipelineEvent>()
+
+        private fun start(): AssistViewModel {
+            coEvery { webSocketRepository.sendVoiceData(any(), any()) } returns true
+            coEvery {
+                webSocketRepository.runAssistPipelineForVoice(any(), any(), anyNullable(), anyNullable(), anyNullable())
+            } returns events
+            return createViewModel(flowOf(shortArrayOf(1, 2, 3))).also {
+                it.onCreate(
+                    hasPermission = true,
+                    serverId = null,
+                    pipelineId = null,
+                    startListening = true,
+                    wakeWordPhrase = null,
+                    externalVoiceRequest = true,
+                )
+            }
+        }
+
+        private suspend fun audioReady() {
+            events.emit(
+                AssistPipelineEvent(
+                    AssistPipelineEventType.RUN_START,
+                    AssistPipelineRunStart("test-pipeline", "en", mapOf("stt_binary_handler_id" to 42)),
+                ),
+            )
+            events.emit(AssistPipelineEvent(AssistPipelineEventType.STT_START, null))
+        }
+
+        private suspend fun intentEnd() {
+            events.emit(
+                AssistPipelineEvent(
+                    AssistPipelineEventType.STT_END,
+                    AssistPipelineSttEnd(mapOf("text" to "test")),
+                ),
+            )
+            events.emit(
+                AssistPipelineEvent(
+                    AssistPipelineEventType.INTENT_END,
+                    AssistPipelineIntentEnd(
+                        ConversationResponse(
+                            response = ConversationSpeechResponse(
+                                speech = ConversationSpeechPlainResponse(plain = mapOf("speech" to "Done")),
+                            ),
+                            conversationId = "test-conv",
+                        ),
+                    ),
+                ),
+            )
+        }
+
+        @Test
+        fun `Given paused external session When command ends Then follow-up starts and silence closes it`() = runTest {
+            viewModel = start()
+            runCurrent()
+            viewModel.onPause(keepExternalVoiceSession = true)
+            audioReady()
+            runCurrent()
+            intentEnd()
+            events.emit(AssistPipelineEvent(AssistPipelineEventType.RUN_END, null))
+            runCurrent()
+            assertTrue(viewModel.externalVoiceSessionActive)
+            coVerify(exactly = 2) {
+                webSocketRepository.runAssistPipelineForVoice(any(), any(), anyNullable(), anyNullable(), anyNullable())
+            }
+            // Time before the new microphone and server are ready must not consume the window.
+            advanceTimeBy(6.seconds)
+            runCurrent()
+            assertFalse(viewModel.shouldFinish)
+            audioReady()
+            runCurrent()
+            advanceTimeBy(FOLLOW_UP_SILENCE - 1.seconds)
+            runCurrent()
+            assertFalse(viewModel.shouldFinish)
+            advanceTimeBy(1.seconds)
+            runCurrent()
+            assertTrue(viewModel.shouldFinish)
+            assertFalse(viewModel.externalVoiceSessionActive)
+            viewModel.onDestroy()
+        }
+
+        @Test
+        fun `Given follow-up speech When VAD starts before timeout Then do not cut off the command`() = runTest {
+            viewModel = start()
+            runCurrent()
+            audioReady()
+            intentEnd()
+            events.emit(AssistPipelineEvent(AssistPipelineEventType.RUN_END, null))
+            runCurrent()
+            audioReady()
+            runCurrent()
+            advanceTimeBy(4.seconds)
+            events.emit(AssistPipelineEvent(AssistPipelineEventType.STT_VAD_START, null))
+            runCurrent()
+            advanceTimeBy(8.seconds)
+            runCurrent()
+            assertFalse(viewModel.shouldFinish)
+            val intent = mockk<Intent>(relaxed = true) {
+                every { action } returns Intent.ACTION_VOICE_COMMAND
+            }
+            viewModel.onNewIntent(intent, lockedMatches = true, externalVoiceRequest = true)
+            runCurrent()
+            coVerify(exactly = 2) {
+                webSocketRepository.runAssistPipelineForVoice(any(), any(), anyNullable(), anyNullable(), anyNullable())
+            }
+            viewModel.onDestroy()
+        }
+
+        @Test
+        fun `Given pending TTS When voice run ends Then wait for playback before follow-up`() = runTest {
+            val playbackStates = MutableSharedFlow<PlaybackState>()
+            val provider = mockk<ServerConnectionStateProvider>()
+            coEvery { serverManager.connectionStateProvider(any()) } returns provider
+            every { provider.urlFlow(anyNullable()) } returns flowOf(UrlState.HasUrl(URL("http://test-ha.local")))
+            every { audioUrlPlayer.playAudio(any(), any()) } returns playbackStates
+            viewModel = start()
+            runCurrent()
+            audioReady()
+            intentEnd()
+            events.emit(
+                AssistPipelineEvent(
+                    AssistPipelineEventType.TTS_END,
+                    AssistPipelineTtsEnd(TtsOutputResponse("audio/mpeg", "/api/tts_proxy/test.mp3")),
+                ),
+            )
+            runCurrent()
+            playbackStates.emit(PlaybackState.PLAYING)
+            events.emit(AssistPipelineEvent(AssistPipelineEventType.RUN_END, null))
+            runCurrent()
+            advanceTimeBy(10.seconds)
+            runCurrent()
+            assertFalse(viewModel.shouldFinish)
+            coVerify(exactly = 1) {
+                webSocketRepository.runAssistPipelineForVoice(any(), any(), anyNullable(), anyNullable(), anyNullable())
+            }
+            playbackStates.emit(PlaybackState.STOP_PLAYING)
+            runCurrent()
+            coVerify(exactly = 2) {
+                webSocketRepository.runAssistPipelineForVoice(any(), any(), anyNullable(), anyNullable(), anyNullable())
+            }
+            viewModel.onDestroy()
+        }
+
+        @Test
+        fun `Given external session When pause has no foreground authorization Then close`() = runTest {
+            viewModel = start()
+            runCurrent()
+            viewModel.onPause()
+            runCurrent()
+            assertTrue(viewModel.shouldFinish)
+            assertFalse(viewModel.externalVoiceSessionActive)
+            viewModel.onDestroy()
+        }
     }
 
     @Nested

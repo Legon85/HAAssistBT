@@ -552,6 +552,11 @@
             </intent-filter>
         </activity>
 
+        <service
+            android:name=".assist.service.AssistConversationService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
+
         <activity android:name=".assist.AssistActivity"
             android:exported="true"
             android:windowSoftInputMode="adjustResize"

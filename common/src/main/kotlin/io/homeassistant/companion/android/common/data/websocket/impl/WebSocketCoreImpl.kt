@@ -85,6 +85,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.decodeFromJsonElement
@@ -956,14 +957,31 @@ internal class WebSocketCoreImpl(
             } else if (subscriptionType == SUBSCRIBE_TYPE_ASSIST_PIPELINE_RUN) {
                 val eventType = (response.event as? JsonObject)?.get("type")
                 if ((eventType as? JsonPrimitive)?.isString == true) {
-                    val eventDataMap = response.event["data"]
-                    if (eventDataMap == null) {
-                        Timber.w("Received Assist pipeline event without data, skipping")
+                    val eventDataMap = response.event["data"] ?: JsonNull
+                    val type = eventType.jsonPrimitive.content
+                    if (eventDataMap == JsonNull && type in setOf(
+                            AssistPipelineEventType.RUN_START,
+                            AssistPipelineEventType.STT_END,
+                            AssistPipelineEventType.INTENT_START,
+                            AssistPipelineEventType.INTENT_PROGRESS,
+                            AssistPipelineEventType.INTENT_END,
+                            AssistPipelineEventType.TTS_END,
+                            AssistPipelineEventType.ERROR,
+                        )
+                    ) {
+                        Timber.w("Received Assist pipeline event without required data, skipping")
                         return
                     }
-                    val eventData = when (eventType.jsonPrimitive.content) {
+                    val eventData = when (type) {
                         AssistPipelineEventType.RUN_START ->
                             kotlinJsonMapper.decodeFromJsonElement<AssistPipelineRunStart>(eventDataMap)
+
+                        AssistPipelineEventType.STT_START,
+                        AssistPipelineEventType.STT_VAD_START,
+                        AssistPipelineEventType.STT_VAD_END,
+                        AssistPipelineEventType.RUN_END,
+                        AssistPipelineEventType.TTS_START,
+                        -> null
 
                         AssistPipelineEventType.STT_END ->
                             kotlinJsonMapper.decodeFromJsonElement<AssistPipelineSttEnd>(eventDataMap)

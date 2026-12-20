@@ -11,6 +11,8 @@ object AssistPipelineEventType {
     const val RUN_END = "run-end"
     const val STT_START = "stt-start"
     const val STT_END = "stt-end"
+    const val STT_VAD_START = "stt-vad-start"
+    const val STT_VAD_END = "stt-vad-end"
     const val INTENT_START = "intent-start"
     const val INTENT_PROGRESS = "intent-progress"
     const val INTENT_END = "intent-end"

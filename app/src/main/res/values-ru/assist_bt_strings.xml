@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="bt_conversation_title">HA Assist BT</string>
+    <string name="bt_conversation_running">Голосовой диалог активен</string>
+    <string name="bt_conversation_stop">Завершить диалог</string>
+</resources>

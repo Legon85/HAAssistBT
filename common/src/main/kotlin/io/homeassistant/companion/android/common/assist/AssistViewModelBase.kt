@@ -26,6 +26,7 @@ import io.homeassistant.companion.android.util.UrlUtil
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -134,6 +135,26 @@ abstract class AssistViewModelBase(
     protected fun isAssistRequestBusy(): Boolean =
         activePipelineJob?.isActive == true || currentPlayAudioJob?.isActive == true
 
+    /** Callbacks for the phone's explicitly invoked, bounded voice conversation. */
+    protected open fun onVoiceAudioReady() = Unit
+    protected open fun onVoiceSpeechStarted() = Unit
+    protected open fun onVoiceInputEnded() = Unit
+    protected open fun onVoiceIntentCompleted() = Unit
+    protected open fun onVoicePipelineFailed() = Unit
+
+    protected suspend fun awaitAssistRequestIdle() {
+        activePipelineJob?.join()
+        currentPlayAudioJob?.join()
+        recorderJob?.join()
+    }
+
+    protected fun cancelAssistRequest() {
+        continueConversation.set(false)
+        activePipelineJob?.cancel()
+        stopRecording(sendRecorded = false)
+        stopPlayback()
+    }
+
     private val bluetoothStrategy: DefaultAssistAudioStrategy?
         get() = (audioStrategy as? DefaultAssistAudioStrategy)?.takeIf { it.bluetoothPlaybackHandoff }
 
@@ -152,9 +173,10 @@ abstract class AssistViewModelBase(
         val isVoice = text == null
         val captureFinished = if (isVoice && bluetoothStrategy != null) CompletableDeferred<Unit>() else null
         currentPathBeingPlayed = null
+        continueConversation.set(false)
         if (bluetoothStrategy != null) activePipelineJob?.cancel()
         var job: Job? = null
-        job = viewModelScope.launch {
+        job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             val flow = try {
                 if (isVoice) {
                     serverManager.webSocketRepository(selectedServerId).runAssistPipelineForVoice(
@@ -191,7 +213,9 @@ abstract class AssistViewModelBase(
                     }
 
                     AssistPipelineEventType.STT_START -> handleSttStart()
+                    AssistPipelineEventType.STT_VAD_START -> if (isVoice) onVoiceSpeechStarted()
                     AssistPipelineEventType.STT_END -> {
+                        if (isVoice) onVoiceInputEnded()
                         handleSttEnd(event.data as? AssistPipelineSttEnd, onEvent)
                         captureFinished?.complete(Unit)
                     }
@@ -200,10 +224,11 @@ abstract class AssistViewModelBase(
                         onEvent,
                     )
 
-                    AssistPipelineEventType.INTENT_END -> handleIntentEnd(
-                        event.data as? AssistPipelineIntentEnd,
-                        onEvent,
-                    )
+                    AssistPipelineEventType.INTENT_END -> {
+                        val data = event.data as? AssistPipelineIntentEnd
+                        handleIntentEnd(data, onEvent)
+                        if (isVoice && data != null) onVoiceIntentCompleted()
+                    }
 
                     AssistPipelineEventType.TTS_END -> handleTtsEnd(
                         event.data as? AssistPipelineTtsEnd,
@@ -232,9 +257,11 @@ abstract class AssistViewModelBase(
             } ?: run {
                 stopRecording()
                 onEvent(AssistEvent.Message.Output(app.getString(R.string.assist_error)))
+                if (isVoice) onVoicePipelineFailed()
             }
         }
         activePipelineJob = job
+        job.start()
     }
 
     private suspend fun awaitPlaybackRoute(captureFinished: CompletableDeferred<Unit>?) {
@@ -390,8 +417,13 @@ abstract class AssistViewModelBase(
             }
 
             try {
+                var audioReady = false
                 for (data in audioChannel) {
-                    serverManager.webSocketRepository(selectedServerId).sendVoiceData(handlerId, data)
+                    val sent = serverManager.webSocketRepository(selectedServerId).sendVoiceData(handlerId, data)
+                    if (sent && !audioReady && data.isNotEmpty()) {
+                        audioReady = true
+                        onVoiceAudioReady()
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -404,6 +436,11 @@ abstract class AssistViewModelBase(
 
     @OptIn(ExperimentalCoroutinesApi::class)
     private suspend fun playAudio(path: String): Flow<PlaybackState> {
+        if (bluetoothStrategy != null) {
+            val urlState = serverManager.connectionStateProvider(selectedServerId).urlFlow().first()
+            val baseUrl = (urlState as? UrlState.HasUrl)?.url
+            return UrlUtil.handle(baseUrl, path)?.let { audioUrlPlayer.playAudio(it.toString()) } ?: emptyFlow()
+        }
         return serverManager.connectionStateProvider(selectedServerId).urlFlow().flatMapLatest { urlState ->
             val baseUrl = if (urlState is UrlState.HasUrl) {
                 urlState.url
@@ -419,9 +456,15 @@ abstract class AssistViewModelBase(
     protected fun stopRecording(sendRecorded: Boolean = true) {
         stopAudioCapture()
 
-        binaryHandlerId?.let { handlerId ->
+        val handlerId = binaryHandlerId
+        binaryHandlerId = null
+        if (!sendRecorded || sttReady?.isCompleted != true) {
+            clearRecorderState()
+        } else if (handlerId != null) {
             finalizeRecording(handlerId, sendRecorded)
-        } ?: clearRecorderState()
+        } else if (recorderJob?.isCompleted != false) {
+            clearRecorderState()
+        }
 
         updateInputModeAfterRecording()
     }

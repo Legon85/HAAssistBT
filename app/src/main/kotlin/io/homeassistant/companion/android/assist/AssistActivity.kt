@@ -120,9 +120,13 @@ class AssistActivity : BaseActivity() {
         externalVoiceRequest = isExternalVoiceRequest(intent)
         updateShowWhenLocked()
 
+        // Resolve the lazy Hilt ViewModel outside snapshotFlow's read-only snapshot.
+        // Its constructor creates and populates Compose state, which must be writable.
+        val assistViewModel = viewModel
+
         // Do not depend on a resumed Compose window for closing a voice session.
         lifecycleScope.launch {
-            snapshotFlow { viewModel.shouldFinish to viewModel.externalVoiceSessionActive }
+            snapshotFlow { assistViewModel.shouldFinish to assistViewModel.externalVoiceSessionActive }
                 .collect { (shouldFinish, active) ->
                     if (!active && serviceRequested) {
                         serviceRequested = false
